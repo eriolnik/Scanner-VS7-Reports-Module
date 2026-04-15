@@ -7,10 +7,18 @@ import html
 import json
 import os
 import re
+import socket
 import sys
+import threading
+import time
+import urllib.parse
+import webbrowser
 import zipfile
 import tempfile
 from collections import Counter, defaultdict
+from email.parser import BytesParser
+from email.policy import default as email_policy_default
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Dict, List, Tuple, Iterable, Set
 
 
@@ -903,6 +911,744 @@ def load_audit_data_from_path(path: str) -> List[Dict[str, str]]:
     """Загрузить данные аудита из CSV-файла, ZIP-архива или директории."""
     _, _, audit_rows = load_all([path])
     return audit_rows
+
+
+def runtime_base_dir() -> str:
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def reports_output_dir() -> str:
+    out_dir = os.path.join(runtime_base_dir(), "generated_reports")
+    os.makedirs(out_dir, exist_ok=True)
+    return out_dir
+
+
+def sanitize_report_stem(value: str, default: str = "report") -> str:
+    stem = re.sub(r"[^0-9A-Za-zА-Яа-я._-]+", "_", (value or "").strip(), flags=re.UNICODE)
+    stem = stem.strip("._-")
+    return stem or default
+
+
+def write_html_report(html_body: str, prefix: str = "report") -> str:
+    stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+    file_name = f"{sanitize_report_stem(prefix)}_{stamp}.html"
+    out_path = os.path.join(reports_output_dir(), file_name)
+    with open(out_path, "w", encoding="utf-8") as f:
+        f.write(repair_generated_html_text(html_body))
+    return out_path
+
+
+def generate_full_report_from_paths(paths: Iterable[str], title: str = "Отчёт по результатам сканирования"):
+    vuln_rows, pass_rows, audit_rows = load_all(paths)
+    if not (vuln_rows or pass_rows or audit_rows):
+        raise ValueError("Не удалось загрузить ни одного поддерживаемого CSV или ZIP файла.")
+
+    vuln_summary = summarize_vulns(vuln_rows)
+    pass_summary = summarize_passwords(pass_rows)
+    audit_summary = summarize_audit(audit_rows)
+    html_body = build_html_report(vuln_summary, pass_summary, audit_summary, title=title)
+    stats = {
+        "vulns": len(vuln_rows),
+        "passwords": len(pass_rows),
+        "audit": len(audit_rows),
+        "assets": len(vuln_summary["by_asset"] or pass_summary["by_asset"] or audit_summary["by_asset"]),
+    }
+    return html_body, stats
+
+
+def count_unique_assets(rows: List[Dict[str, str]]) -> int:
+    return len({normalize_ip(row) for row in rows}) if rows else 0
+
+
+def generate_diff_report_from_paths(
+    before_paths: Iterable[str],
+    after_paths: Iterable[str],
+    audit_before_paths: Iterable[str] | None = None,
+    audit_after_paths: Iterable[str] | None = None,
+):
+    before_rows, _, _ = load_all(before_paths)
+    after_rows, _, _ = load_all(after_paths)
+
+    if not before_rows:
+        raise ValueError("Не удалось загрузить данные 'до' для уязвимостей.")
+    if not after_rows:
+        raise ValueError("Не удалось загрузить данные 'после' для уязвимостей.")
+
+    audit_before_rows: List[Dict[str, str]] = []
+    audit_after_rows: List[Dict[str, str]] = []
+
+    if audit_before_paths:
+        _, _, audit_before_rows = load_all(audit_before_paths)
+    if audit_after_paths:
+        _, _, audit_after_rows = load_all(audit_after_paths)
+
+    html_body = build_vuln_diff_report_html(before_rows, after_rows, audit_before_rows, audit_after_rows)
+    stats = {
+        "before_assets": count_unique_assets(before_rows),
+        "after_assets": count_unique_assets(after_rows),
+        "before_vulns": len(before_rows),
+        "after_vulns": len(after_rows),
+        "audit_before": len(audit_before_rows),
+        "audit_after": len(audit_after_rows),
+    }
+    return html_body, stats
+
+
+def parse_multipart_form_data(handler: BaseHTTPRequestHandler):
+    content_type = handler.headers.get("Content-Type", "")
+    content_length = int(handler.headers.get("Content-Length", "0") or "0")
+
+    if "multipart/form-data" not in content_type:
+        raise ValueError("Ожидалась форма загрузки файлов.")
+    if content_length <= 0:
+        raise ValueError("Форма не содержит данных.")
+
+    payload = handler.rfile.read(content_length)
+    raw_message = (
+        f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode("utf-8") + payload
+    )
+    message = BytesParser(policy=email_policy_default).parsebytes(raw_message)
+
+    fields: Dict[str, List[str]] = defaultdict(list)
+    files = []
+
+    for part in message.iter_parts():
+        if part.get_content_disposition() != "form-data":
+            continue
+
+        field_name = part.get_param("name", header="content-disposition") or ""
+        file_name = part.get_filename()
+        part_payload = part.get_payload(decode=True) or b""
+
+        if file_name:
+            files.append(
+                {
+                    "field_name": field_name,
+                    "file_name": os.path.basename(file_name),
+                    "content": part_payload,
+                }
+            )
+            continue
+
+        charset = part.get_content_charset() or "utf-8"
+        fields[field_name].append(part_payload.decode(charset, errors="replace"))
+
+    return fields, files
+
+
+def save_uploaded_files(temp_dir: str, files, field_name: str) -> List[str]:
+    saved_paths = []
+    for item in files:
+        if item["field_name"] != field_name or not item["file_name"]:
+            continue
+        source_name = item["file_name"]
+        lower_name = source_name.lower()
+        if not (lower_name.endswith(".csv") or lower_name.endswith(".zip")):
+            continue
+        temp_path = os.path.join(temp_dir, os.path.basename(source_name))
+        with open(temp_path, "wb") as f:
+            f.write(item["content"])
+        saved_paths.append(temp_path)
+    return saved_paths
+
+
+def pick_available_port(host: str, preferred_port: int, attempts: int = 25) -> int:
+    for port in range(preferred_port, preferred_port + attempts):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                sock.bind((host, port))
+            except OSError:
+                continue
+            return port
+    raise OSError(f"Не удалось найти свободный порт, начиная с {preferred_port}.")
+
+
+def open_browser_async(url: str, delay: float = 0.8) -> None:
+    def _open():
+        time.sleep(delay)
+        webbrowser.open(url)
+
+    threading.Thread(target=_open, daemon=True).start()
+
+
+def render_web_page(title: str, body: str) -> str:
+    def esc(value: str) -> str:
+        return html.escape(str(value))
+
+    return f"""<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{esc(title)}</title>
+  <style>
+    :root {{
+      --bg: #09111f;
+      --panel: rgba(10, 18, 32, 0.88);
+      --panel-strong: rgba(11, 23, 42, 0.96);
+      --line: rgba(124, 151, 192, 0.22);
+      --text: #eef4ff;
+      --muted: #9eb0ca;
+      --accent: #7ce0b8;
+      --accent-strong: #2bb58a;
+      --danger: #ff8f8f;
+      --shadow: 0 24px 80px rgba(0, 0, 0, 0.35);
+    }}
+    * {{ box-sizing: border-box; }}
+    body {{
+      margin: 0;
+      min-height: 100vh;
+      font-family: "Segoe UI", Tahoma, sans-serif;
+      color: var(--text);
+      background:
+        radial-gradient(circle at top left, rgba(43, 181, 138, 0.18), transparent 28%),
+        radial-gradient(circle at top right, rgba(71, 145, 255, 0.16), transparent 24%),
+        linear-gradient(160deg, #08101c 0%, #0c1526 55%, #13233e 100%);
+    }}
+    a {{ color: var(--accent); }}
+    .shell {{
+      width: min(1120px, calc(100vw - 32px));
+      margin: 24px auto;
+      padding: 24px;
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: 28px;
+      box-shadow: var(--shadow);
+      backdrop-filter: blur(16px);
+    }}
+    .hero {{
+      display: grid;
+      grid-template-columns: 1.4fr 0.9fr;
+      gap: 18px;
+      align-items: stretch;
+    }}
+    .hero-card, .info-card {{
+      background: var(--panel-strong);
+      border: 1px solid var(--line);
+      border-radius: 22px;
+      padding: 22px;
+    }}
+    h1, h2, h3, p {{ margin-top: 0; }}
+    h1 {{ font-size: clamp(28px, 4vw, 44px); line-height: 1.05; margin-bottom: 12px; }}
+    .lead {{ color: var(--muted); font-size: 16px; line-height: 1.55; }}
+    .accent {{ color: var(--accent); }}
+    .form-card {{
+      margin-top: 18px;
+      padding: 22px;
+      border-radius: 22px;
+      background: linear-gradient(180deg, rgba(15, 27, 49, 0.96), rgba(9, 18, 34, 0.94));
+      border: 1px solid var(--line);
+    }}
+    .form-card.diff {{
+      background: linear-gradient(180deg, rgba(28, 24, 49, 0.96), rgba(13, 15, 36, 0.94));
+    }}
+    .grid {{
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+      gap: 14px;
+    }}
+    .forms-grid {{
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+      gap: 18px;
+      margin-top: 18px;
+    }}
+    label {{
+      display: block;
+      margin-bottom: 8px;
+      color: var(--muted);
+      font-size: 13px;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+    }}
+    input[type="text"], input[type="file"] {{
+      width: 100%;
+      border: 1px solid rgba(130, 158, 200, 0.28);
+      border-radius: 16px;
+      padding: 14px 16px;
+      background: rgba(4, 10, 20, 0.7);
+      color: var(--text);
+    }}
+    input[type="file"] {{
+      min-height: 132px;
+      padding: 18px;
+      border-style: dashed;
+    }}
+    .actions {{
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      margin-top: 18px;
+      align-items: center;
+    }}
+    .button {{
+      border: 0;
+      border-radius: 999px;
+      padding: 14px 22px;
+      font-size: 15px;
+      cursor: pointer;
+      text-decoration: none;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      background: linear-gradient(135deg, var(--accent), var(--accent-strong));
+      color: #042114;
+      font-weight: 700;
+    }}
+    .button.secondary {{
+      background: rgba(124, 151, 192, 0.12);
+      color: var(--text);
+      border: 1px solid var(--line);
+    }}
+    .button.danger {{
+      background: rgba(255, 143, 143, 0.14);
+      color: #ffd7d7;
+      border: 1px solid rgba(255, 143, 143, 0.25);
+    }}
+    .note, .badge {{
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 12px;
+      border-radius: 999px;
+      background: rgba(124, 151, 192, 0.1);
+      color: var(--muted);
+      font-size: 13px;
+    }}
+    .alert {{
+      margin-bottom: 16px;
+      padding: 14px 16px;
+      border-radius: 16px;
+      border: 1px solid rgba(255, 143, 143, 0.24);
+      background: rgba(122, 32, 44, 0.22);
+      color: #ffd5d5;
+    }}
+    .success {{
+      margin-bottom: 16px;
+      padding: 14px 16px;
+      border-radius: 16px;
+      border: 1px solid rgba(124, 224, 184, 0.22);
+      background: rgba(29, 97, 72, 0.24);
+      color: #d7ffee;
+    }}
+    .facts {{
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+      gap: 12px;
+      margin-top: 18px;
+    }}
+    .fact {{
+      background: rgba(255, 255, 255, 0.03);
+      border: 1px solid rgba(124, 151, 192, 0.12);
+      border-radius: 18px;
+      padding: 16px;
+    }}
+    .fact strong {{
+      display: block;
+      font-size: 28px;
+      margin-bottom: 6px;
+    }}
+    .fact span {{
+      color: var(--muted);
+    }}
+    .viewer-toolbar {{
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 16px;
+      padding: 16px;
+      border-radius: 20px;
+      background: var(--panel-strong);
+      border: 1px solid var(--line);
+    }}
+    .viewer-toolbar .path {{
+      color: var(--muted);
+      word-break: break-word;
+    }}
+    .viewer-frame {{
+      width: 100%;
+      min-height: calc(100vh - 180px);
+      border: 0;
+      border-radius: 18px;
+      background: white;
+    }}
+    .list {{
+      margin: 0;
+      padding-left: 18px;
+      color: var(--muted);
+      line-height: 1.6;
+    }}
+    .hint {{
+      margin-top: 10px;
+      color: var(--muted);
+      font-size: 13px;
+      line-height: 1.5;
+    }}
+    @media (max-width: 880px) {{
+      .shell {{ padding: 16px; margin: 16px auto; }}
+      .hero {{ grid-template-columns: 1fr; }}
+      .viewer-toolbar {{ align-items: flex-start; }}
+    }}
+  </style>
+</head>
+<body>
+  {body}
+</body>
+</html>"""
+
+
+def render_web_home_page(error_message: str = "", success_message: str = "") -> str:
+    alert_html = f'<div class="alert">{html.escape(error_message)}</div>' if error_message else ""
+    success_html = f'<div class="success">{html.escape(success_message)}</div>' if success_message else ""
+    body = f"""
+  <main class="shell">
+    <section class="hero">
+      <div class="hero-card">
+        <span class="badge">Portable web-режим</span>
+        <h1>Генератор <span class="accent">HTML-отчетов</span> по данным сканера</h1>
+        <p class="lead">
+          Эта локальная страница работает прямо из `scanner_report.py` или из собранного `.exe`.
+          Ничего устанавливать пользователю не нужно: открываем программу, загружаем `CSV` или `ZIP`,
+          нажимаем кнопку и получаем готовый HTML-отчет в браузере.
+        </p>
+      </div>
+      <aside class="info-card">
+        <h3>Как это работает</h3>
+        <ul class="list">
+          <li>Поддерживаются файлы `CSV` и `ZIP` из выгрузок сканера.</li>
+          <li>Можно загружать несколько файлов сразу, как раньше через CLI.</li>
+          <li>Готовые HTML сохраняются в папку `generated_reports` рядом со скриптом или `.exe`.</li>
+          <li>Сервер работает только локально на `127.0.0.1`.</li>
+        </ul>
+      </aside>
+    </section>
+
+    {alert_html}
+    {success_html}
+
+    <section class="forms-grid">
+      <section class="form-card">
+        <span class="badge">Общий отчет</span>
+        <h3 style="margin-top:14px;">Обычная генерация HTML</h3>
+        <form method="post" action="/generate" enctype="multipart/form-data">
+          <div class="grid">
+            <div>
+              <label for="inputs">Входные файлы</label>
+              <input id="inputs" name="inputs" type="file" accept=".csv,.zip" multiple required>
+              <div class="hint">Можно загрузить сразу несколько `CSV` и `ZIP`, как в терминальном режиме.</div>
+            </div>
+            <div>
+              <label for="report_name">Префикс имени отчета</label>
+              <input id="report_name" name="report_name" type="text" placeholder="report">
+              <div class="hint">Если оставить пустым, будет использовано имя `report`.</div>
+            </div>
+          </div>
+          <div class="actions">
+            <button class="button" type="submit">Сгенерировать HTML-отчет</button>
+            <span class="note">После генерации откроется страница просмотра отчета.</span>
+          </div>
+        </form>
+      </section>
+
+      <section class="form-card diff">
+        <span class="badge">Diff отчет</span>
+        <h3 style="margin-top:14px;">Сравнение “до / после”</h3>
+        <form method="post" action="/generate-diff" enctype="multipart/form-data">
+          <div class="grid">
+            <div>
+              <label for="before_inputs">Уязвимости до</label>
+              <input id="before_inputs" name="before_inputs" type="file" accept=".csv,.zip" multiple required>
+            </div>
+            <div>
+              <label for="after_inputs">Уязвимости после</label>
+              <input id="after_inputs" name="after_inputs" type="file" accept=".csv,.zip" multiple required>
+            </div>
+            <div>
+              <label for="audit_before_inputs">Аудит до</label>
+              <input id="audit_before_inputs" name="audit_before_inputs" type="file" accept=".csv,.zip" multiple>
+            </div>
+            <div>
+              <label for="audit_after_inputs">Аудит после</label>
+              <input id="audit_after_inputs" name="audit_after_inputs" type="file" accept=".csv,.zip" multiple>
+            </div>
+            <div>
+              <label for="diff_report_name">Префикс имени diff-отчета</label>
+              <input id="diff_report_name" name="report_name" type="text" placeholder="report_vuln_diff">
+            </div>
+          </div>
+          <div class="hint">
+            Для diff нужны два набора уязвимостей: “до” и “после”. Аудит “до/после” можно прикладывать необязательно.
+          </div>
+          <div class="actions">
+            <button class="button" type="submit">Сгенерировать diff-отчет</button>
+            <a class="button secondary" href="/shutdown">Завершить программу</a>
+          </div>
+        </form>
+      </section>
+    </section>
+  </main>
+"""
+    return render_web_page("Scanner Report Web", body)
+
+
+def render_viewer_page(report_name: str, report_path: str, metadata: Dict[str, object] | None = None) -> str:
+    metadata = metadata or {}
+    report_url = f"/reports/{urllib.parse.quote(report_name)}"
+    download_url = f"/reports-download/{urllib.parse.quote(report_name)}"
+    report_title = str(metadata.get("title") or "Отчет готов")
+    stats_cards = metadata.get("stats_cards") or [
+        {"value": 0, "label": "данных"}
+    ]
+    facts_html = "".join(
+        f'<div class="fact"><strong>{html.escape(str(card.get("value", "")))}</strong><span>{html.escape(str(card.get("label", "")))}</span></div>'
+        for card in stats_cards
+    )
+    body = f"""
+  <main class="shell">
+    <div class="viewer-toolbar">
+      <div>
+        <h2 style="margin-bottom:8px;">{html.escape(report_title)}</h2>
+        <div class="path">{html.escape(report_path)}</div>
+      </div>
+      <div class="actions" style="margin-top:0;">
+        <a class="button" href="/">Новый отчет</a>
+        <a class="button secondary" href="{report_url}" target="_blank" rel="noopener noreferrer">Открыть чистый HTML</a>
+        <a class="button secondary" href="{download_url}">Скачать HTML-файл</a>
+        <a class="button danger" href="/shutdown">Завершить программу</a>
+      </div>
+    </div>
+
+    <div class="facts">{facts_html}</div>
+
+    <iframe class="viewer-frame" src="{report_url}" title="HTML report"></iframe>
+  </main>
+"""
+    return render_web_page("Просмотр отчета", body)
+
+
+def render_shutdown_page() -> str:
+    body = """
+  <main class="shell">
+    <section class="hero-card">
+      <span class="badge">Локальный сервер остановлен</span>
+      <h1>Программу можно закрывать</h1>
+      <p class="lead">
+        Локальный веб-сервер завершает работу. Эту вкладку можно закрыть.
+        Для нового запуска просто откройте `.exe` или снова выполните `python scanner_report.py --web`.
+      </p>
+    </section>
+  </main>
+"""
+    return render_web_page("Завершение работы", body)
+
+
+class ScannerReportWebServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, server_address, handler_class, idle_timeout: int = 1800):
+        super().__init__(server_address, handler_class)
+        self.idle_timeout = idle_timeout
+        self.last_activity = time.time()
+        self.generated_reports_meta: Dict[str, Dict[str, object]] = {}
+
+    def touch(self) -> None:
+        self.last_activity = time.time()
+
+
+class ScannerReportWebHandler(BaseHTTPRequestHandler):
+    server_version = "ScannerReportWeb/1.0"
+
+    def log_message(self, format, *args):
+        print(f"[WEB] {self.address_string()} - {format % args}")
+
+    def _send_html(self, html_text: str, status: int = 200) -> None:
+        payload = html_text.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def _redirect(self, location: str, status: int = 303) -> None:
+        self.send_response(status)
+        self.send_header("Location", location)
+        self.end_headers()
+
+    def _send_file(self, path: str, content_type: str = "text/html; charset=utf-8", download_name: str = "") -> None:
+        with open(path, "rb") as f:
+            payload = f.read()
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        if download_name:
+            quoted_name = urllib.parse.quote(download_name)
+            self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{quoted_name}")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def _safe_report_path(self, report_name: str) -> str:
+        safe_name = os.path.basename(urllib.parse.unquote(report_name))
+        report_path = os.path.join(reports_output_dir(), safe_name)
+        if not os.path.isfile(report_path):
+            raise FileNotFoundError(safe_name)
+        return report_path
+
+    def do_GET(self):
+        self.server.touch()
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+
+        if path == "/":
+            self._send_html(render_web_home_page())
+            return
+
+        if path.startswith("/viewer/"):
+            report_name = path[len("/viewer/") :]
+            try:
+                report_path = self._safe_report_path(report_name)
+            except FileNotFoundError:
+                self._send_html(render_web_home_page(error_message="Отчет не найден или уже удален."), status=404)
+                return
+
+            metadata = self.server.generated_reports_meta.get(os.path.basename(report_path), {})
+            self._send_html(render_viewer_page(os.path.basename(report_path), report_path, metadata))
+            return
+
+        if path.startswith("/reports/"):
+            report_name = path[len("/reports/") :]
+            try:
+                report_path = self._safe_report_path(report_name)
+            except FileNotFoundError:
+                self._send_html(render_web_home_page(error_message="Файл отчета не найден."), status=404)
+                return
+
+            self._send_file(report_path)
+            return
+
+        if path.startswith("/reports-download/"):
+            report_name = path[len("/reports-download/") :]
+            try:
+                report_path = self._safe_report_path(report_name)
+            except FileNotFoundError:
+                self._send_html(render_web_home_page(error_message="Файл отчета для скачивания не найден."), status=404)
+                return
+
+            self._send_file(report_path, download_name=os.path.basename(report_path))
+            return
+
+        if path == "/shutdown":
+            self._send_html(render_shutdown_page())
+            threading.Thread(target=self.server.shutdown, daemon=True).start()
+            return
+
+        self._send_html(render_web_home_page(error_message="Страница не найдена."), status=404)
+
+    def do_POST(self):
+        self.server.touch()
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path not in ("/generate", "/generate-diff"):
+            self._send_html(render_web_home_page(error_message="Неподдерживаемый POST-запрос."), status=404)
+            return
+
+        try:
+            fields, files = parse_multipart_form_data(self)
+            with tempfile.TemporaryDirectory(prefix="scanner_report_web_") as temp_dir:
+                if parsed.path == "/generate":
+                    saved_paths = save_uploaded_files(temp_dir, files, "inputs")
+                    if not saved_paths:
+                        raise ValueError("Нужно выбрать хотя бы один CSV или ZIP файл.")
+
+                    report_prefix = sanitize_report_stem(
+                        (fields.get("report_name") or ["report"])[0],
+                        default="report",
+                    )
+                    html_body, stats = generate_full_report_from_paths(saved_paths)
+                    metadata = {
+                        "title": "Обычный HTML-отчет готов",
+                        "stats_cards": [
+                            {"value": stats.get("assets", 0), "label": "активов"},
+                            {"value": stats.get("vulns", 0), "label": "уязвимостей"},
+                            {"value": stats.get("passwords", 0), "label": "паролей"},
+                            {"value": stats.get("audit", 0), "label": "проверок аудита"},
+                        ],
+                    }
+                else:
+                    before_paths = save_uploaded_files(temp_dir, files, "before_inputs")
+                    after_paths = save_uploaded_files(temp_dir, files, "after_inputs")
+                    audit_before_paths = save_uploaded_files(temp_dir, files, "audit_before_inputs")
+                    audit_after_paths = save_uploaded_files(temp_dir, files, "audit_after_inputs")
+
+                    if not before_paths:
+                        raise ValueError("Для diff-отчета нужно загрузить файл(ы) уязвимостей 'до'.")
+                    if not after_paths:
+                        raise ValueError("Для diff-отчета нужно загрузить файл(ы) уязвимостей 'после'.")
+
+                    report_prefix = sanitize_report_stem(
+                        (fields.get("report_name") or ["report_vuln_diff"])[0],
+                        default="report_vuln_diff",
+                    )
+                    html_body, stats = generate_diff_report_from_paths(
+                        before_paths,
+                        after_paths,
+                        audit_before_paths=audit_before_paths,
+                        audit_after_paths=audit_after_paths,
+                    )
+                    metadata = {
+                        "title": "Diff-отчет готов",
+                        "stats_cards": [
+                            {"value": stats.get("before_assets", 0), "label": "активов до"},
+                            {"value": stats.get("after_assets", 0), "label": "активов после"},
+                            {"value": stats.get("before_vulns", 0), "label": "уязвимостей до"},
+                            {"value": stats.get("after_vulns", 0), "label": "уязвимостей после"},
+                            {"value": stats.get("audit_before", 0), "label": "проверок аудита до"},
+                            {"value": stats.get("audit_after", 0), "label": "проверок аудита после"},
+                        ],
+                    }
+
+                report_path = write_html_report(html_body, prefix=report_prefix)
+                report_name = os.path.basename(report_path)
+                self.server.generated_reports_meta[report_name] = metadata
+
+            self._redirect(f"/viewer/{urllib.parse.quote(report_name)}")
+        except Exception as exc:
+            self._send_html(render_web_home_page(error_message=str(exc)), status=400)
+
+
+def run_web_server(host: str = "127.0.0.1", port: int = 8765, open_browser: bool = True, idle_timeout: int = 1800) -> int:
+    actual_port = pick_available_port(host, port)
+    server = ScannerReportWebServer((host, actual_port), ScannerReportWebHandler, idle_timeout=idle_timeout)
+    url = f"http://{host}:{actual_port}/"
+
+    def _idle_watchdog():
+        while True:
+            time.sleep(5)
+            if time.time() - server.last_activity > server.idle_timeout:
+                print(f"Веб-сервер остановлен из-за бездействия более {server.idle_timeout} сек.")
+                server.shutdown()
+                return
+
+    threading.Thread(target=_idle_watchdog, daemon=True).start()
+
+    if open_browser:
+        open_browser_async(url)
+
+    print(f"Локальный веб-интерфейс доступен по адресу: {url}")
+    print(f"Готовые HTML-отчеты сохраняются в: {reports_output_dir()}")
+    print("Для остановки сервера откройте в браузере кнопку 'Завершить программу' или закройте процесс.")
+
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nОстановка веб-сервера по Ctrl+C")
+    finally:
+        server.server_close()
+
+    return 0
 
 
 def percent(part: int, total: int) -> float:
@@ -3652,11 +4398,41 @@ def parse_args(argv=None):
         dest="audit_after",
         help=repair_cli_text("Путь к CSV или ZIP с аудитом конфигурации 'после' для сравнения правил в дифф-отчёте."),
     )
+    parser.add_argument(
+        "--web",
+        action="store_true",
+        help=repair_cli_text("Запустить локальный веб-интерфейс для загрузки файлов и генерации HTML-отчета в браузере."),
+    )
+    parser.add_argument(
+        "--cli",
+        action="store_true",
+        help=repair_cli_text("Принудительно использовать старый CLI-режим. Полезно, если приложение собрано в .exe."),
+    )
+    parser.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help=repair_cli_text("Хост для локального веб-интерфейса (по умолчанию 127.0.0.1)."),
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=8765,
+        help=repair_cli_text("Предпочитаемый порт для локального веб-интерфейса (по умолчанию 8765)."),
+    )
+    parser.add_argument(
+        "--no-browser",
+        action="store_true",
+        help=repair_cli_text("Не открывать браузер автоматически при запуске веб-интерфейса."),
+    )
     return parser.parse_args(argv)
 
 
 def main(argv=None):
     args = parse_args(argv)
+    raw_argv = list(argv) if argv is not None else sys.argv[1:]
+
+    if args.web or (getattr(sys, "frozen", False) and not raw_argv and not args.cli):
+        return run_web_server(host=args.host, port=args.port, open_browser=not args.no_browser)
 
     # Если пользователь не передал пути через аргументы, в интерактивном сценарии
     # спрашиваем их в терминале.
