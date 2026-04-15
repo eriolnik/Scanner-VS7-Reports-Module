@@ -1,0 +1,20 @@
+__pycache__/
+*.pyc
+
+*.html
+*.csv
+*.zip
+*.bak
+
+report*.html
+111.html
+11111.html
+11221.html
+12121.html
+dif.html
+проверка.html
+проверка2.html
+audit_rule_check.html
+
+тест/
+старые версии/
