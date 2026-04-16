@@ -1,5 +1,21 @@
 # ScannerRep_Dep
 
+## Актуальная модель проекта
+
+Теперь `main` — это единый источник правды для проекта.
+
+Один и тот же `scanner_report.py` используется в трех сценариях:
+
+- CLI: `python scanner_report.py`
+- Windows: запуск собранного `ScannerReport.exe`
+- Linux: запуск через `run_scanner_report.sh`
+
+Идея такая:
+
+- функционал отчета меняется один раз в `scanner_report.py`;
+- Windows и Linux отличаются только способом запуска и упаковкой;
+- новые доработки логики нужно вносить в `main`, а не разносить по отдельным копиям файла.
+
 Скрипт для сборки HTML-отчетов по результатам работы `СКАНЕР-ВС 7.2`.
 
 Проект объединяет три типа данных:
@@ -267,8 +283,8 @@ python scanner_report.py --web --no-browser
 Для Linux добавлен отдельный launcher-скрипт:
 
 ```bash
-chmod +x run_linux.sh
-./run_linux.sh
+chmod +x run_scanner_report.sh
+./run_scanner_report.sh
 ```
 
 Что он делает:
@@ -282,12 +298,12 @@ chmod +x run_linux.sh
 Можно переопределить host и port через переменные окружения:
 
 ```bash
-SCANNER_REPORT_PORT=8780 ./run_linux.sh
-SCANNER_REPORT_HOST=127.0.0.1 ./run_linux.sh
+SCANNER_REPORT_PORT=8780 ./run_scanner_report.sh
+SCANNER_REPORT_HOST=127.0.0.1 ./run_scanner_report.sh
 ```
 
 Можно передавать и дополнительные аргументы Python-режима:
 
 ```bash
-./run_linux.sh --no-browser
+./run_scanner_report.sh --no-browser
 ```
